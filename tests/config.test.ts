@@ -60,7 +60,9 @@ test("resolveDecisionConfig enforces HTTPS or loopback HTTP and rejects unsafe U
     { endpoint: " https://codex.unblocklabs.ai/v1/decisions " },
     { endpoint: "https://codex.unblocklabs.ai/v1/decisions path" },
     { model: " " },
+    { model: "liquid/d1.3-ultra-20261130" },
     { model: "liquid/d1.2-ultra-20261116" },
+    { model: "liquid/d1.2-20261116" },
     { apiKey: "a", apiKeyFile: "/tmp/key" },
     { apiKeyFile: "relative/key.env" },
     { timeoutMs: 0 },
@@ -71,20 +73,35 @@ test("resolveDecisionConfig enforces HTTPS or loopback HTTP and rejects unsafe U
   }
 });
 
+test("resolveDecisionConfig accepts canonical Liquid aliases on Codex LB", () => {
+  for (const model of ["liquid/d1.3-ultra", "liquid/d1.2-ultra", "liquid/d1.2"]) {
+    const resolved = resolveDecisionConfig({ model });
+    assert.equal(resolved.model, model);
+    assert.equal(decisionModelScope(model, DEFAULT_DECISIONS_ENDPOINT), model);
+  }
+});
+
 test("matchesDecisionModel, decisionModelScope, and estimateStateTokens behave strictly", () => {
+  assert.equal(DEFAULT_DECISIONS_MODEL, "liquid/d1.3-ultra");
+  assert.equal(matchesDecisionModel("liquid/d1.3-ultra", "liquid/d1.3-ultra"), true);
+  assert.equal(matchesDecisionModel("liquid/d1.3-ultra-20261130", "liquid/d1.3-ultra"), true);
+  assert.equal(matchesDecisionModel("liquid/d1.3-ultra-2026-11-30", "liquid/d1.3-ultra"), true);
   assert.equal(matchesDecisionModel("liquid/d1.2-ultra", "liquid/d1.2-ultra"), true);
   assert.equal(matchesDecisionModel("liquid/d1.2-ultra-20261116", "liquid/d1.2-ultra"), true);
-  assert.equal(matchesDecisionModel("liquid/d1.2-ultra-2026-11-16", "liquid/d1.2-ultra"), true);
+  assert.equal(matchesDecisionModel("liquid/d1.2-20261116", "liquid/d1.2"), true);
+  assert.equal(matchesDecisionModel("liquid/d1.2-ultra", "liquid/d1.2"), false);
   assert.equal(matchesDecisionModel("jev-1.14.0", "jev-latest"), true);
-  for (const bad of ["liquid/d1.2-ultra-mini", "liquid/d1.2-ultra-", "liquid/d1.2-ultra2", "jev-1.13.0", "", 42, null]) {
-    assert.equal(matchesDecisionModel(bad, "liquid/d1.2-ultra"), false, String(bad));
+  for (const bad of ["liquid/d1.3-ultra-mini", "liquid/d1.3-ultra-", "liquid/d1.3-ultra2", "liquid/d1.2-ultra", "jev-1.13.0", "", 42, null]) {
+    assert.equal(matchesDecisionModel(bad, "liquid/d1.3-ultra"), false, String(bad));
   }
 
+  assert.equal(decisionModelScope("liquid/d1.3-ultra", DEFAULT_DECISIONS_ENDPOINT), "liquid/d1.3-ultra");
   assert.equal(decisionModelScope("liquid/d1.2-ultra", DEFAULT_DECISIONS_ENDPOINT), "liquid/d1.2-ultra");
+  assert.equal(decisionModelScope("liquid/d1.2", DEFAULT_DECISIONS_ENDPOINT), "liquid/d1.2");
   assert.equal(decisionModelScope("jev-1.13.0", LEGACY_SYSTEMONE_ENDPOINT), "jev-1.13.0");
   assert.equal(
-    decisionModelScope("liquid/d1.2-ultra", "https://openrouter.ai/api/alpha/decisions"),
-    "liquid/d1.2-ultra@https://openrouter.ai/api/alpha/decisions",
+    decisionModelScope("liquid/d1.3-ultra", "https://openrouter.ai/api/alpha/decisions"),
+    "liquid/d1.3-ultra@https://openrouter.ai/api/alpha/decisions",
   );
   assert.equal(estimateStateTokens("123456"), 2);
 });

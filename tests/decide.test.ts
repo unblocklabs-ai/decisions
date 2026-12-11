@@ -19,7 +19,7 @@ test("decide() sends array-wrapped state on /decisions, validates answers, strip
         seenUrl = String(url);
         seenBody = JSON.parse(String(init?.body));
         return Response.json({
-          model: "liquid/d1.2-ultra-20261116",
+          model: "liquid/d1.3-ultra-20261130",
           answers: {
             useful: { type: "noul", noul: 0.88, extra_provider_field: "ignored" },
             kind: {
@@ -51,9 +51,9 @@ test("decide() sends array-wrapped state on /decisions, validates answers, strip
   );
 
   assert.equal(seenUrl, "https://codex.unblocklabs.ai/v1/decisions");
-  assert.equal(seenBody?.model, "liquid/d1.2-ultra");
+  assert.equal(seenBody?.model, "liquid/d1.3-ultra");
   assert.deepEqual(seenBody?.state, [{ request: "hello" }]);
-  assert.equal(result.model, "liquid/d1.2-ultra-20261116");
+  assert.equal(result.model, "liquid/d1.3-ultra-20261130");
   assert.deepEqual(result.answers.useful, { type: "noul", noul: 0.88 });
   assert.equal(result.answers.kind.choice, "a");
   assert.equal(result.answers.quality.score, 2.1);
@@ -89,7 +89,7 @@ test("decide() allows 2-decimal rounding across 8 options but rejects extra unkn
     { apiKey: "k" },
     {
       fetch: async () => Response.json({
-        model: "liquid/d1.2-ultra",
+        model: "liquid/d1.3-ultra",
         answers: { target: { type: "choice", choice: "o1", confidence: 0.13, probabilities: validRounded } },
       }),
     },
@@ -101,7 +101,7 @@ test("decide() allows 2-decimal rounding across 8 options but rejects extra unkn
     { apiKey: "k" },
     {
       fetch: async () => Response.json({
-        model: "liquid/d1.2-ultra",
+        model: "liquid/d1.3-ultra",
         answers: {
           target: {
             type: "choice",
@@ -173,7 +173,7 @@ test("decide() validates empty questions, overrides.timeoutMs, allowExtraAnswerK
       fetch: async () => {
         called = true;
         return Response.json({
-          model: "liquid/d1.2-ultra",
+          model: "liquid/d1.3-ultra",
           answers: {
             ok: { type: "noul", noul: 0.9 },
             unrequested: { type: "noul", noul: 0.1 },
@@ -206,4 +206,52 @@ test("decide() validates empty questions, overrides.timeoutMs, allowExtraAnswerK
   // decideRaw returns parsed JSON payload for partial-response callers
   const raw = await client.decideRaw("s", { ok: noul("?") }) as { answers: Record<string, unknown> };
   assert.equal("ok" in raw.answers && "unrequested" in raw.answers, true);
+});
+
+test("decide() supports choice multiple and order/top modifiers and validates invalid combinations", async () => {
+  const opts = { red: "Red", blue: "Blue", green: "Green" };
+  assert.throws(() => choice("Q", opts, { multiple: true, order: true } as never), { name: "DecisionError", code: "invalid_config" });
+  assert.throws(() => choice("Q", opts, { top: 2 }), { name: "DecisionError", code: "invalid_config" });
+  assert.throws(() => choice("Q", opts, { order: true, top: 4 }), { name: "DecisionError", code: "invalid_config" });
+  assert.throws(() => choice("Q", opts, { order: true, top: 0 }), { name: "DecisionError", code: "invalid_config" });
+
+  let seenBody: Record<string, unknown> | undefined;
+  const client = createDecisionClient(
+    { apiKey: "k" },
+    {
+      fetch: async (_url, init) => {
+        seenBody = JSON.parse(String(init?.body));
+        return Response.json({
+          model: "liquid/d1.3-ultra",
+          answers: {
+            colors: {
+              type: "choice",
+              choices: ["red", "blue"],
+              probabilities: { red: 0.97, blue: 0.96, green: 0.01 },
+            },
+            ranked: {
+              type: "choice",
+              choice: "red",
+              confidence: 0.64,
+              probabilities: { red: 0.76, blue: 0.19, green: 0.05 },
+              order: ["red", "blue"],
+            },
+          },
+        });
+      },
+    },
+  );
+
+  const res = await client.decide("Red and blue apples.", {
+    colors: choice("Which colors?", opts, { multiple: true }),
+    ranked: choice("Rank colors.", opts, { order: true, top: 2 }),
+  });
+
+  const sentQuestions = seenBody?.questions as Record<string, Record<string, unknown>>;
+  assert.equal(sentQuestions.colors.multiple, true);
+  assert.equal(sentQuestions.ranked.order, true);
+  assert.equal(sentQuestions.ranked.top, 2);
+  assert.deepEqual(res.answers.colors.choices, ["red", "blue"]);
+  assert.equal(res.answers.ranked.choice, "red");
+  assert.deepEqual(res.answers.ranked.order, ["red", "blue"]);
 });

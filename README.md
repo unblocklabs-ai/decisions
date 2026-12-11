@@ -17,7 +17,7 @@ import { createDecisionClient, noul, choice, score } from "@unblocklabs/decision
 
 const client = createDecisionClient({
   endpoint: "https://codex.unblocklabs.ai/v1/decisions",
-  model: "liquid/d1.2-ultra",
+  model: "liquid/d1.3-ultra",
   apiKeyFile: "/home/you/.openclaw/secrets/unblock-memory-decisions.env",
   timeoutMs: 1500,
 });
@@ -53,7 +53,7 @@ import { createDecisionClient, textField, numberField, dateField } from "@unbloc
 
 const client = createDecisionClient({
   endpoint: "https://codex.unblocklabs.ai/v1/decisions",
-  model: "liquid/d1.2-ultra",
+  model: "liquid/d1.3-ultra",
   apiKey: process.env.CODEX_LB_API_KEY,
 });
 

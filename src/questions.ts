@@ -10,10 +10,26 @@ export interface NoulQuestion {
   readonly criteria?: { readonly true: unknown; readonly false: unknown };
 }
 
+export interface ChoiceOptions {
+  readonly multiple?: boolean;
+  readonly order?: boolean;
+  readonly top?: number;
+}
+
 export interface ChoiceQuestion<K extends string = string> {
   readonly type: "choice";
   readonly instructions: QuestionInstructions;
   readonly criteria: Readonly<Record<K, unknown>>;
+  readonly multiple?: false;
+  readonly order?: boolean;
+  readonly top?: number;
+}
+
+export interface MultiChoiceQuestion<K extends string = string> {
+  readonly type: "choice";
+  readonly instructions: QuestionInstructions;
+  readonly criteria: Readonly<Record<K, unknown>>;
+  readonly multiple: true;
 }
 
 export interface ScoreQuestion {
@@ -22,7 +38,7 @@ export interface ScoreQuestion {
   readonly criteria: readonly unknown[];
 }
 
-export type DecisionQuestion = NoulQuestion | ChoiceQuestion | ScoreQuestion;
+export type DecisionQuestion = NoulQuestion | ChoiceQuestion | MultiChoiceQuestion | ScoreQuestion;
 export type QuestionMap = Record<string, DecisionQuestion>;
 
 export interface NoulAnswer {
@@ -35,6 +51,13 @@ export interface ChoiceAnswer<K extends string = string> {
   choice: K;
   confidence: number;
   probabilities: Record<K, number>;
+  order?: K[];
+}
+
+export interface MultiChoiceAnswer<K extends string = string> {
+  type: "choice";
+  choices: K[];
+  probabilities: Record<K, number>;
 }
 
 export interface ScoreAnswer {
@@ -46,6 +69,7 @@ export interface ScoreAnswer {
 
 export type AnswerFor<Q extends DecisionQuestion> =
   Q extends NoulQuestion ? NoulAnswer :
+  Q extends MultiChoiceQuestion<infer K> ? MultiChoiceAnswer<K> :
   Q extends ChoiceQuestion<infer K> ? ChoiceAnswer<K> :
   Q extends ScoreQuestion ? ScoreAnswer :
   never;
@@ -71,12 +95,43 @@ export function noul(
 export function choice<const C extends Record<string, unknown>>(
   instructions: QuestionInstructions,
   criteria: C,
-): ChoiceQuestion<Extract<keyof C, string>> {
+  options: { readonly multiple: true },
+): MultiChoiceQuestion<Extract<keyof C, string>>;
+export function choice<const C extends Record<string, unknown>>(
+  instructions: QuestionInstructions,
+  criteria: C,
+  options?: { readonly multiple?: false; readonly order?: boolean; readonly top?: number },
+): ChoiceQuestion<Extract<keyof C, string>>;
+export function choice<const C extends Record<string, unknown>>(
+  instructions: QuestionInstructions,
+  criteria: C,
+  options?: ChoiceOptions,
+): ChoiceQuestion<Extract<keyof C, string>> | MultiChoiceQuestion<Extract<keyof C, string>> {
   const keys = Object.keys(criteria);
   if (keys.length < 2) {
     throw new DecisionError("Choice question requires at least two criteria options", "invalid_config");
   }
-  return { type: "choice", instructions, criteria };
+  if (options?.multiple && (options.order !== undefined || options.top !== undefined)) {
+    throw new DecisionError("Choice question cannot combine multiple with order or top", "invalid_config");
+  }
+  if (options?.top !== undefined) {
+    if (!options.order) {
+      throw new DecisionError("Choice question top requires order: true", "invalid_config");
+    }
+    if (typeof options.top !== "number" || !Number.isInteger(options.top) || options.top < 1 || options.top > keys.length) {
+      throw new DecisionError(`Choice question top must be an integer between 1 and ${keys.length}`, "invalid_config");
+    }
+  }
+  if (options?.multiple) {
+    return { type: "choice", instructions, criteria, multiple: true };
+  }
+  return {
+    type: "choice",
+    instructions,
+    criteria,
+    ...(options?.order !== undefined ? { order: options.order } : {}),
+    ...(options?.top !== undefined ? { top: options.top } : {}),
+  };
 }
 
 export function score(
@@ -122,7 +177,10 @@ function validateProbabilitySum(entries: [string, number][]): void {
   }
 }
 
-function parseSingleAnswer(question: DecisionQuestion, raw: unknown): NoulAnswer | ChoiceAnswer | ScoreAnswer {
+function parseSingleAnswer(
+  question: DecisionQuestion,
+  raw: unknown,
+): NoulAnswer | ChoiceAnswer | MultiChoiceAnswer | ScoreAnswer {
   if (question.type === "noul") {
     const parsed = noulAnswerSchema.safeParse(raw);
     if (!parsed.success) {
@@ -136,12 +194,33 @@ function parseSingleAnswer(question: DecisionQuestion, raw: unknown): NoulAnswer
     if (labels.length < 2) {
       throw new DecisionError("Choice question requires at least two criteria options", "invalid_config");
     }
+    const labelEnum = z.enum(labels as [string, ...string[]]);
     const probShape = Object.fromEntries(labels.map(label => [label, probabilitySchema]));
+    if (question.multiple === true) {
+      const multiSchema = z.object({
+        type: z.literal("choice"),
+        choices: z.array(labelEnum),
+        probabilities: z.object(probShape).strict(),
+      });
+      const parsed = multiSchema.safeParse(raw);
+      if (!parsed.success) {
+        throw new DecisionError("Decision model returned invalid choice answer", "invalid_response");
+      }
+      const probabilities = Object.fromEntries(
+        labels.map(label => [label, parsed.data.probabilities[label]!]),
+      );
+      return {
+        type: "choice",
+        choices: parsed.data.choices,
+        probabilities,
+      };
+    }
     const choiceSchema = z.object({
       type: z.literal("choice"),
-      choice: z.enum(labels as [string, ...string[]]),
+      choice: labelEnum,
       confidence: probabilitySchema,
       probabilities: z.object(probShape).strict(),
+      order: z.array(labelEnum).optional(),
     });
     const parsed = choiceSchema.safeParse(raw);
     if (!parsed.success) {
@@ -156,6 +235,7 @@ function parseSingleAnswer(question: DecisionQuestion, raw: unknown): NoulAnswer
       choice: parsed.data.choice,
       confidence: parsed.data.confidence,
       probabilities,
+      ...(parsed.data.order ? { order: parsed.data.order } : {}),
     };
   }
 
@@ -220,7 +300,7 @@ export function parseDecisionResponse<Q extends QuestionMap>(
     throw new DecisionError("Decision model returned unexpected answer keys", "invalid_response");
   }
 
-  const projected: Record<string, NoulAnswer | ChoiceAnswer | ScoreAnswer> = {};
+  const projected: Record<string, NoulAnswer | ChoiceAnswer | MultiChoiceAnswer | ScoreAnswer> = {};
   for (const key of expectedKeys) {
     projected[key] = parseSingleAnswer(questions[key]!, answerRecord[key]);
   }

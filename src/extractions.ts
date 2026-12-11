@@ -34,6 +34,7 @@ export interface ListField {
   readonly type: "list";
   readonly instructions?: QuestionInstructions;
   readonly items?: ListItemType | (string & {});
+  readonly max?: number;
 }
 
 export type ExtractionField = TextField | NumberField | DateField | EstimateField | ListField;
@@ -113,10 +114,14 @@ function isLiquidD12Model(model: string): boolean {
   return /^liquid\/d1\.2(?:-|$)/u.test(model);
 }
 
+function isLiquidD1Model(model: string): boolean {
+  return /^liquid\/d1\.(?:2|3)(?:-|$)/u.test(model);
+}
+
 /**
  * Validates extraction fields & image asset constraints before making a paid request.
- * Enforces Liquid d1.2 / d1.2-ultra rules (null_threshold > 0 on text/number/date,
- * rejected on estimate/list, and image assets allowed only with estimate fields).
+ * Enforces Liquid d1.2 / d1.3 rules (null_threshold in (0, 1) required on d1.2 text/number/date,
+ * rejected on estimate/list, list max in 1..64, and image assets allowed only with estimate fields).
  */
 export function validateExtractionRequest(
   model: string,
@@ -131,8 +136,9 @@ export function validateExtractionRequest(
     throw new DecisionError("Extraction request accepts at most 8 image assets", "invalid_config");
   }
   const d12 = isLiquidD12Model(model);
+  const d1 = isLiquidD1Model(model);
   for (const [name, field] of entries) {
-    if (d12 && assets && assets.length > 0 && field.type !== "estimate") {
+    if (d1 && assets && assets.length > 0 && field.type !== "estimate") {
       throw new DecisionError(`Model ${model} only supports image assets with estimate fields, not "${name}" (${field.type})`, "invalid_config");
     }
     if (field.type === "text" || field.type === "number" || field.type === "date") {
@@ -146,6 +152,11 @@ export function validateExtractionRequest(
       }
     } else if ("null_threshold" in field && (field as Record<string, unknown>).null_threshold !== undefined) {
       throw new DecisionError(`Extraction field "${name}" (${field.type}) does not accept null_threshold`, "invalid_config");
+    }
+    if (field.type === "list" && field.max !== undefined) {
+      if (typeof field.max !== "number" || !Number.isInteger(field.max) || field.max < 1 || field.max > 64) {
+        throw new DecisionError(`Extraction field "${name}" max must be an integer between 1 and 64`, "invalid_config");
+      }
     }
   }
 }

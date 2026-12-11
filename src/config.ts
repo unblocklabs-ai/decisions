@@ -2,12 +2,13 @@ import { isAbsolute } from "node:path";
 import { DecisionError } from "./errors.js";
 
 export const DEFAULT_DECISIONS_ENDPOINT = "https://codex.unblocklabs.ai/v1/decisions";
-export const DEFAULT_DECISIONS_MODEL = "liquid/d1.2-ultra";
+export const DEFAULT_DECISIONS_MODEL = "liquid/d1.3-ultra";
 export const LEGACY_SYSTEMONE_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
 export const LEGACY_SYSTEMONE_MODEL = "jev-1.13.0";
 
 const CODEX_ORIGIN = "https://codex.unblocklabs.ai";
 const LEGACY_ORIGIN = "https://api.typesafe.ai";
+const CODEX_LIQUID_ALIASES = ["liquid/d1.3-ultra", "liquid/d1.2-ultra", "liquid/d1.2"] as const;
 const DATE_SNAPSHOT_SUFFIX = /^(?:\d{8}|\d{4}-\d{2}-\d{2})$/u;
 const JEV_VERSION = /^jev-\d+\.\d+\.\d+$/u;
 
@@ -16,7 +17,7 @@ export type DecisionDialect = "decisions" | "systemone";
 export interface DecisionModelConfig {
   /** Decision endpoint URL (HTTPS, or loopback HTTP for local development/tests). */
   endpoint?: string;
-  /** Model alias sent in request body (e.g. "liquid/d1.2-ultra" or "jev-1.13.0"). */
+  /** Model alias sent in request body (e.g. "liquid/d1.3-ultra", "liquid/d1.2-ultra", or "jev-1.13.0"). */
   model?: string;
   /** Inline bearer token (mutually exclusive with apiKeyFile). */
   apiKey?: string;
@@ -134,8 +135,8 @@ export function defaultFileEnvKeys(endpoint = DEFAULT_DECISIONS_ENDPOINT): reado
 }
 
 /**
- * Accept the exact requested model, a provider-dated snapshot (e.g. `liquid/d1.2-ultra-20261116`),
- * or `jev-latest` -> `jev-X.Y.Z`. Rejects unrelated variants such as `liquid/d1.2-ultra-mini`.
+ * Accept the exact requested model, a provider-dated snapshot (e.g. `liquid/d1.3-ultra-20261130`),
+ * or `jev-latest` -> `jev-X.Y.Z`. Rejects unrelated variants such as `liquid/d1.3-ultra-mini`.
  */
 export function matchesDecisionModel(returned: unknown, requested = DEFAULT_DECISIONS_MODEL): returned is string {
   if (typeof returned !== "string" || !returned) return false;
@@ -154,7 +155,9 @@ export function matchesDecisionModel(returned: unknown, requested = DEFAULT_DECI
 export function decisionModelScope(model = DEFAULT_DECISIONS_MODEL, endpoint?: string): string {
   if (!endpoint) return model;
   const canonical = endpoint.replace(/\/+$/u, "");
-  if (canonical === DEFAULT_DECISIONS_ENDPOINT && model === DEFAULT_DECISIONS_MODEL) return model;
+  if (canonical === DEFAULT_DECISIONS_ENDPOINT && (CODEX_LIQUID_ALIASES as readonly string[]).includes(model)) {
+    return model;
+  }
   if (canonical === LEGACY_SYSTEMONE_ENDPOINT && model.startsWith("jev-")) return model;
   return `${model}@${canonical}`;
 }
@@ -175,11 +178,15 @@ export function resolveDecisionConfig(input: DecisionModelConfig = {}): Resolved
     throw new DecisionError("Decision model must be a non-empty string", "invalid_config");
   }
   const model = input.model !== undefined ? input.model.trim() : defaultDecisionModel(endpoint);
-  if (endpoint === DEFAULT_DECISIONS_ENDPOINT && model.startsWith(`${DEFAULT_DECISIONS_MODEL}-`)) {
-    throw new DecisionError(
-      `Decision model must use the alias "${DEFAULT_DECISIONS_MODEL}" for ${DEFAULT_DECISIONS_ENDPOINT}`,
-      "invalid_config",
-    );
+  if (endpoint === DEFAULT_DECISIONS_ENDPOINT) {
+    for (const alias of CODEX_LIQUID_ALIASES) {
+      if (model.startsWith(`${alias}-`) && DATE_SNAPSHOT_SUFFIX.test(model.slice(alias.length + 1))) {
+        throw new DecisionError(
+          `Decision model must use the alias "${alias}" for ${DEFAULT_DECISIONS_ENDPOINT}`,
+          "invalid_config",
+        );
+      }
+    }
   }
 
   for (const field of ["apiKey", "apiKeyFile"] as const) {
