@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   DecisionError,
+  buildEscalationRequestBody,
   createDecisionClient,
   deriveResponsesEndpoint,
   listField,
@@ -307,5 +308,121 @@ describe("DecisionClient.escalate and extractWithEscalation", () => {
       ),
       (e: unknown) => e instanceof DecisionError && e.code === "cancelled",
     );
+  });
+});
+
+describe("escalation jsonSchema structured output", () => {
+  const schema = {
+    type: "object",
+    properties: { errors: { type: "array", items: { type: "string" } } },
+    required: ["errors"],
+    additionalProperties: false,
+  };
+  const responsesConfig = resolveEscalationConfig(
+    { model: "gpt-6-luna" },
+    "https://codex.unblocklabs.ai/v1/decisions",
+  );
+  const chatConfig = resolveEscalationConfig({
+    endpoint: "https://codex.unblocklabs.ai/v1/chat/completions",
+    model: "gpt-6.1-terra",
+  });
+
+  it("sends Responses API text.format with strict defaulting to true and respecting strict:false", () => {
+    const { body } = buildEscalationRequestBody(responsesConfig, {
+      content: "log",
+      instructions: "Extract errors",
+      jsonSchema: { name: " errors ", schema },
+    });
+    assert.deepEqual(body.text, {
+      format: { type: "json_schema", name: "errors", strict: true, schema },
+    });
+    assert.equal(body.response_format, undefined);
+
+    const loose = buildEscalationRequestBody(responsesConfig, {
+      content: "log",
+      instructions: "Extract errors",
+      jsonSchema: { name: "errors", schema, strict: false },
+    });
+    assert.deepEqual(loose.body.text, {
+      format: { type: "json_schema", name: "errors", strict: false, schema },
+    });
+
+    const plain = buildEscalationRequestBody(responsesConfig, { content: "log", instructions: "Extract errors" });
+    assert.equal("text" in plain.body, false);
+  });
+
+  it("sends Chat Completions response_format.json_schema", () => {
+    const { body } = buildEscalationRequestBody(chatConfig, {
+      content: "log",
+      instructions: "Extract errors",
+      jsonSchema: { name: "errors", schema },
+    });
+    assert.deepEqual(body.response_format, {
+      type: "json_schema",
+      json_schema: { name: "errors", strict: true, schema },
+    });
+    assert.equal(body.text, undefined);
+
+    const plain = buildEscalationRequestBody(chatConfig, { content: "log", instructions: "Extract errors" });
+    assert.equal("response_format" in plain.body, false);
+  });
+
+  it("rejects empty name or non-object schema with invalid_config", () => {
+    const invalid: unknown[] = [
+      { name: "   ", schema },
+      { name: "", schema },
+      { name: "errors", schema: null },
+      { name: "errors", schema: [] },
+      { name: "errors", schema: "{}" },
+    ];
+    for (const jsonSchema of invalid) {
+      for (const config of [responsesConfig, chatConfig]) {
+        assert.throws(
+          () => buildEscalationRequestBody(config, {
+            content: "log",
+            instructions: "Extract errors",
+            jsonSchema: jsonSchema as never,
+          }),
+          (e: unknown) => e instanceof DecisionError && e.code === "invalid_config",
+        );
+      }
+    }
+  });
+
+  it("extractWithEscalation forwards jsonSchema on fallback escalation", async () => {
+    const escalationBodies: Array<Record<string, unknown>> = [];
+    const client = createDecisionClient(
+      {
+        endpoint: "https://codex.unblocklabs.ai/v1/decisions",
+        apiKey: "sk-test",
+        escalation: { model: "gpt-6-luna" },
+      },
+      {
+        fetch: async (url, init) => {
+          if (String(url).endsWith("/extractions")) {
+            return jsonResponse({ error: "upstream down" }, 500);
+          }
+          escalationBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return jsonResponse({
+            model: "gpt-6-luna",
+            status: "completed",
+            output: [{ type: "message", content: [{ type: "output_text", text: '{"errors":["exit 1"]}' }] }],
+          });
+        },
+      },
+    );
+
+    const out = await client.extractWithEscalation(
+      "log output",
+      { spans: listField({ items: "text", instructions: "Copy errors" }) },
+      { instructions: "Extract errors", jsonSchema: { name: "errors", schema } },
+    );
+
+    assert.equal(out.source, "escalated");
+    assert.deepEqual(JSON.parse(out.escalation.text), { errors: ["exit 1"] });
+    assert.equal(escalationBodies.length, 1);
+    assert.deepEqual(escalationBodies[0]!.text, {
+      format: { type: "json_schema", name: "errors", strict: true, schema },
+    });
   });
 });

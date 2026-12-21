@@ -90,6 +90,7 @@ export {
   type EscalateInput,
   type EscalateOverrides,
   type EscalateResult,
+  type EscalationJsonSchema,
   type ExtractWithEscalationOptions,
   type ExtractWithEscalationResult,
 } from "./src/escalate.js";

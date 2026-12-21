@@ -406,6 +406,7 @@ export function createDecisionClient(
           instructions: options.instructions,
           ...(options.context !== undefined ? { context: options.context } : {}),
           ...(options.systemPrompt !== undefined ? { systemPrompt: options.systemPrompt } : {}),
+          ...(options.jsonSchema !== undefined ? { jsonSchema: options.jsonSchema } : {}),
         },
         {
           ...(options.signal !== undefined ? { signal: options.signal } : {}),
