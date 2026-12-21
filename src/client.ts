@@ -1,11 +1,25 @@
 import {
   decisionModelScope,
+  defaultAmbientEnvKeys,
+  defaultFileEnvKeys,
   resolveDecisionConfig,
   type DecisionModelConfig,
   type ResolvedDecisionConfig,
+  type ResolvedEscalationConfig,
 } from "./config.js";
 import { resolveDecisionApiKey } from "./credentials.js";
 import { abortedByTimeout, DecisionError } from "./errors.js";
+import {
+  buildEscalationRequestBody,
+  isEscalatableError,
+  parseEscalationResponse,
+  resolveEscalationTimeoutMs,
+  type EscalateInput,
+  type EscalateOverrides,
+  type EscalateResult,
+  type ExtractWithEscalationOptions,
+  type ExtractWithEscalationResult,
+} from "./escalate.js";
 import {
   parseExtractionResponse,
   validateExtractionRequest,
@@ -55,6 +69,20 @@ export interface DecisionClient {
     fields: F,
     overrides?: RequestOverrides & { assets?: readonly ExtractionAsset[] },
   ): Promise<ExtractionResult<F>>;
+  /** Stateless LLM escalation call (POST /responses or /chat/completions) using configured `escalation`. */
+  escalate(
+    input: EscalateInput,
+    overrides?: EscalateOverrides,
+  ): Promise<EscalateResult>;
+  /**
+   * Run fast d1 extraction first; if d1 fails with a runtime error or `shouldEscalate` returns truthy,
+   * automatically escalate to the configured fallback LLM on the same signal.
+   */
+  extractWithEscalation<const F extends FieldMap>(
+    state: unknown,
+    fields: F,
+    options: ExtractWithEscalationOptions<F>,
+  ): Promise<ExtractWithEscalationResult<F>>;
 }
 
 function endpointOrigin(endpoint: string): string | undefined {
@@ -77,19 +105,27 @@ async function postJson(params: {
   apiKey: string;
   body: Record<string, unknown>;
   timeoutMs: number;
+  allowUnlimitedTimeout?: boolean;
+  label?: string;
   signal?: AbortSignal;
   preDispatchRetryAfterOrigins: readonly string[];
   fetchImpl: typeof globalThis.fetch;
 }): Promise<unknown> {
-  const timeout = AbortSignal.timeout(resolveTimeoutMs(params.timeoutMs));
-  const signal = params.signal ? AbortSignal.any([params.signal, timeout]) : timeout;
+  const label = params.label ?? "Decision model";
+  const resolvedTimeout = params.allowUnlimitedTimeout
+    ? resolveEscalationTimeoutMs(params.timeoutMs)
+    : resolveTimeoutMs(params.timeoutMs);
+  const timeout = resolvedTimeout > 0 ? AbortSignal.timeout(resolvedTimeout) : undefined;
+  const signal = timeout
+    ? (params.signal ? AbortSignal.any([params.signal, timeout]) : timeout)
+    : params.signal;
   const origin = endpointOrigin(params.endpoint);
   try {
-    signal.throwIfAborted();
+    signal?.throwIfAborted();
     const response = await params.fetchImpl(params.endpoint, {
       method: "POST",
       redirect: "error",
-      signal,
+      ...(signal ? { signal } : {}),
       headers: {
         Authorization: `Bearer ${params.apiKey}`,
         "Content-Type": "application/json",
@@ -107,7 +143,7 @@ async function postJson(params: {
         // Status is authoritative; discard unsafe cancellation detail.
       }
       throw new DecisionError(
-        `Decision model HTTP ${response.status}`,
+        `${label} HTTP ${response.status}`,
         "http_error",
         response.status,
         retryAfter,
@@ -117,20 +153,20 @@ async function postJson(params: {
       return await response.json();
     } catch (error) {
       if (error instanceof SyntaxError) {
-        throw new DecisionError("Decision model returned invalid JSON", "invalid_response");
+        throw new DecisionError(`${label} returned invalid JSON`, "invalid_response");
       }
       throw error;
     }
   } catch (error) {
     if (error instanceof DecisionError) throw error;
-    if (signal.aborted) {
+    if (signal?.aborted) {
       const timedOut = abortedByTimeout(signal);
       throw new DecisionError(
-        timedOut ? "Decision model request timed out" : "Decision model request cancelled",
+        timedOut ? `${label} request timed out` : `${label} request cancelled`,
         timedOut ? "timeout" : "cancelled",
       );
     }
-    throw new DecisionError("Decision model request failed", "network_error");
+    throw new DecisionError(`${label} request failed`, "network_error");
   }
 }
 
@@ -157,7 +193,42 @@ export function createDecisionClient(
     return resolved;
   }
 
-  return {
+  async function requireEscalationKey(escalation: ResolvedEscalationConfig, override?: string): Promise<string> {
+    if (override !== undefined) {
+      const trimmed = override.trim();
+      if (!trimmed || /\s/u.test(trimmed)) {
+        throw new DecisionError("Escalation apiKey override is invalid", "invalid_credential");
+      }
+      return trimmed;
+    }
+    if (escalation.apiKey !== undefined || escalation.apiKeyFile !== undefined) {
+      const resolved = await resolveDecisionApiKey({
+        ...(escalation.apiKey ? { apiKey: escalation.apiKey } : {}),
+        ...(escalation.apiKeyFile ? { apiKeyFile: escalation.apiKeyFile } : {}),
+        ambientEnvKeys: [],
+        fileEnvKeys: defaultFileEnvKeys(escalation.endpoint),
+      });
+      if (!resolved) {
+        throw new DecisionError("Escalation credential is unavailable", "missing_credential");
+      }
+      return resolved;
+    }
+    const parentOrigin = endpointOrigin(config.endpoint);
+    const escalationOrigin = endpointOrigin(escalation.endpoint);
+    if (parentOrigin !== undefined && parentOrigin === escalationOrigin) {
+      return requireKey();
+    }
+    const resolved = await resolveDecisionApiKey({
+      ambientEnvKeys: defaultAmbientEnvKeys(escalation.endpoint),
+      fileEnvKeys: defaultFileEnvKeys(escalation.endpoint),
+    });
+    if (!resolved) {
+      throw new DecisionError("Escalation credential is unavailable", "missing_credential");
+    }
+    return resolved;
+  }
+
+  const client: DecisionClient = {
     config,
     scope,
     resolveApiKey: (env?: Record<string, string | undefined>) => resolveDecisionApiKey(config, env),
@@ -257,5 +328,99 @@ export function createDecisionClient(
       });
       return parseExtractionResponse(payload, fields, config.model, overrides?.validateModel ?? true);
     },
+
+    async escalate(
+      input: EscalateInput,
+      overrides?: EscalateOverrides,
+    ): Promise<EscalateResult> {
+      const escalation = config.escalation;
+      if (!escalation) {
+        throw new DecisionError("Escalation is not configured on this decision client", "invalid_config");
+      }
+      const timeoutMs = resolveEscalationTimeoutMs(overrides?.timeoutMs ?? escalation.timeoutMs);
+      const { model, body } = buildEscalationRequestBody(escalation, input, overrides);
+      const apiKey = await requireEscalationKey(escalation, overrides?.apiKey);
+      const startedAt = Date.now();
+      const payload = await postJson({
+        endpoint: escalation.endpoint,
+        apiKey,
+        body,
+        timeoutMs,
+        allowUnlimitedTimeout: true,
+        label: "Escalation model",
+        signal: overrides?.signal,
+        preDispatchRetryAfterOrigins: config.preDispatchRetryAfterOrigins,
+        fetchImpl,
+      });
+      return parseEscalationResponse(payload, escalation.api, model, Date.now() - startedAt);
+    },
+
+    async extractWithEscalation<const F extends FieldMap>(
+      state: unknown,
+      fields: F,
+      options: ExtractWithEscalationOptions<F>,
+    ): Promise<ExtractWithEscalationResult<F>> {
+      if (!config.escalation) {
+        throw new DecisionError("Escalation is not configured on this decision client", "invalid_config");
+      }
+      const content = typeof state === "string" ? state : (() => {
+        try {
+          return JSON.stringify(state);
+        } catch {
+          throw new DecisionError("Extraction state must be a non-empty string or JSON-serializable value", "invalid_config");
+        }
+      })();
+      if (typeof content !== "string" || !content) {
+        throw new DecisionError("Extraction state must be a non-empty string or JSON-serializable value", "invalid_config");
+      }
+      const escalateOnError = options.escalateOnError ?? true;
+      let extraction: ExtractionResult<F> | undefined;
+      let d1Error: DecisionError | undefined;
+      let reason: string | undefined;
+
+      try {
+        extraction = await client.extract(state, fields, {
+          ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
+          ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
+          ...(options.validateModel !== undefined ? { validateModel: options.validateModel } : {}),
+          ...(options.assets !== undefined ? { assets: options.assets } : {}),
+        });
+      } catch (error) {
+        if (!escalateOnError || !isEscalatableError(error)) throw error;
+        d1Error = error;
+        reason = error.code;
+      }
+
+      if (extraction !== undefined) {
+        const verdict = options.shouldEscalate?.(extraction);
+        if (!verdict) {
+          return { source: "d1", extraction };
+        }
+        reason = typeof verdict === "string" && verdict.trim() ? verdict.trim() : "rejected";
+      }
+
+      const escalation = await client.escalate(
+        {
+          content,
+          instructions: options.instructions,
+          ...(options.context !== undefined ? { context: options.context } : {}),
+          ...(options.systemPrompt !== undefined ? { systemPrompt: options.systemPrompt } : {}),
+        },
+        {
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
+          ...options.escalationOverrides,
+        },
+      );
+
+      return {
+        source: "escalated",
+        reason: reason ?? "escalated",
+        escalation,
+        ...(extraction !== undefined ? { extraction } : {}),
+        ...(d1Error !== undefined ? { d1Error } : {}),
+      };
+    },
   };
+  return client;
 }

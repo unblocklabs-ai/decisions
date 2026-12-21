@@ -69,6 +69,34 @@ const extracted = await client.extract(
 console.log(extracted.answers.total.value); // 3850 | null
 ```
 
+### LLM Escalation (`escalate` & `extractWithEscalation`)
+
+When a decision/extraction model returns low-confidence results, empty spans, or hits a runtime failure, configure `escalation` to automatically fall back to a fast reader LLM (OpenAI Responses `/v1/responses` — auto-derived from `/v1/decisions` — or `/v1/chat/completions`), inheriting credentials only on matching origins:
+
+```ts
+import { createDecisionClient, listField } from "@unblocklabs/decisions";
+
+const client = createDecisionClient({
+  endpoint: "https://codex.unblocklabs.ai/v1/decisions",
+  model: "liquid/d1.3-ultra",
+  apiKey: process.env.CODEX_LB_API_KEY,
+  escalation: {
+    model: "gpt-6-luna",
+    reasoningEffort: "low",
+    timeoutMs: 30_000, // 0 = unlimited
+  },
+});
+
+const out = await client.extractWithEscalation(
+  rawLogText,
+  { errors: listField({ items: "text", instructions: "Copy failing lines." }) },
+  {
+    instructions: "Summarize all failures and preserve exact paths and error lines.",
+    shouldEscalate: (ext) => !(ext.answers.errors.value?.length) && "empty-spans",
+  },
+);
+```
+
 ## Security & Reliability Guarantees
 
 - **HTTPS-only transport** (loopback HTTP `localhost` / `127.0.0.1` / `[::1]` allowed for local tests), no credentials/query/fragment/whitespace in endpoints, and `redirect: "error"`.

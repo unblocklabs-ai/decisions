@@ -13,6 +13,41 @@ const DATE_SNAPSHOT_SUFFIX = /^(?:\d{8}|\d{4}-\d{2}-\d{2})$/u;
 const JEV_VERSION = /^jev-\d+\.\d+\.\d+$/u;
 
 export type DecisionDialect = "decisions" | "systemone";
+export type EscalationApi = "responses" | "chat_completions";
+
+export interface EscalationConfig {
+  /** Full HTTPS (or loopback HTTP) URL, e.g. "https://codex.unblocklabs.ai/v1/responses".
+   *  When omitted on a DecisionClient whose endpoint ends in "/decisions", derived as "/responses". */
+  endpoint?: string;
+  /** Wire API format. "auto" uses "responses" when path ends with "/responses" and "chat_completions" otherwise. */
+  api?: "auto" | EscalationApi;
+  /** Fallback LLM model ID (e.g. "gpt-6-luna" or "gpt-6.1-terra"). */
+  model: string;
+  /** Optional reasoning effort (e.g. "none" | "low" | "medium" | "high"). */
+  reasoningEffort?: string;
+  /** Inline bearer token (mutually exclusive with apiKeyFile). Inherits parent key only on matching origin. */
+  apiKey?: string;
+  /** Absolute path to a raw token or dotenv file (mutually exclusive with apiKey). */
+  apiKeyFile?: string;
+  /** Per-request timeout in ms (`0` = unlimited). Defaults to 30000. */
+  timeoutMs?: number;
+  /** Optional max output tokens cap (`0` or omitted = unlimited / provider default). */
+  maxOutputTokens?: number;
+  /** Optional default system instructions for escalation calls. */
+  systemPrompt?: string;
+}
+
+export interface ResolvedEscalationConfig {
+  endpoint: string;
+  api: EscalationApi;
+  model: string;
+  reasoningEffort?: string;
+  apiKey?: string;
+  apiKeyFile?: string;
+  timeoutMs: number;
+  maxOutputTokens?: number;
+  systemPrompt?: string;
+}
 
 export interface DecisionModelConfig {
   /** Decision endpoint URL (HTTPS, or loopback HTTP for local development/tests). */
@@ -35,6 +70,8 @@ export interface DecisionModelConfig {
   fileEnvKeys?: readonly string[];
   /** Origins whose HTTP 503 + Retry-After responses are confirmed pre-dispatch rejections. */
   preDispatchRetryAfterOrigins?: readonly string[];
+  /** Optional LLM escalation fallback when d1 is low-confidence, rejected, or unavailable. */
+  escalation?: EscalationConfig;
 }
 
 export interface ResolvedDecisionConfig {
@@ -48,6 +85,7 @@ export interface ResolvedDecisionConfig {
   ambientEnvKeys: readonly string[];
   fileEnvKeys: readonly string[];
   preDispatchRetryAfterOrigins: readonly string[];
+  escalation?: ResolvedEscalationConfig;
 }
 
 export function isLoopbackHostname(hostname: string): boolean {
@@ -114,6 +152,105 @@ export function deriveExtractionsEndpoint(decisionsEndpoint: string): string | u
   } catch {
     return undefined;
   }
+}
+
+export function deriveResponsesEndpoint(decisionsEndpoint: string): string | undefined {
+  try {
+    const url = new URL(decisionsEndpoint);
+    const trimmedPath = url.pathname.replace(/\/+$/u, "");
+    if (!trimmedPath.endsWith("/decisions")) return undefined;
+    url.pathname = `${trimmedPath.slice(0, -"/decisions".length)}/responses`;
+    return url.href.replace(/\/+$/u, "");
+  } catch {
+    return undefined;
+  }
+}
+
+function isResponsesPath(endpoint: string): boolean {
+  try {
+    return new URL(endpoint).pathname.replace(/\/+$/u, "").endsWith("/responses");
+  } catch {
+    return false;
+  }
+}
+
+export function resolveEscalationConfig(
+  input: EscalationConfig,
+  parentDecisionsEndpoint?: string,
+): ResolvedEscalationConfig {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new DecisionError("Escalation config must be an object", "invalid_config");
+  }
+  const rawEndpoint = input.endpoint ?? (parentDecisionsEndpoint ? deriveResponsesEndpoint(parentDecisionsEndpoint) : undefined);
+  if (!rawEndpoint) {
+    throw new DecisionError(
+      "Escalation endpoint is required when it cannot be derived from decisions endpoint",
+      "invalid_config",
+    );
+  }
+  const endpoint = validateDecisionEndpoint(rawEndpoint, "escalation.endpoint");
+
+  if (typeof input.model !== "string" || !input.model.trim()) {
+    throw new DecisionError("Escalation model must be a non-empty string", "invalid_config");
+  }
+  const model = input.model.trim();
+
+  if (input.reasoningEffort !== undefined && (typeof input.reasoningEffort !== "string" || !input.reasoningEffort.trim())) {
+    throw new DecisionError("Escalation reasoningEffort must be a non-empty string", "invalid_config");
+  }
+  const reasoningEffort = input.reasoningEffort?.trim();
+
+  for (const field of ["apiKey", "apiKeyFile"] as const) {
+    const value = input[field];
+    if (value !== undefined && (typeof value !== "string" || !value.trim())) {
+      throw new DecisionError(`Escalation ${field} must be a non-empty string`, "invalid_config");
+    }
+  }
+  const apiKey = input.apiKey?.trim();
+  const apiKeyFile = input.apiKeyFile?.trim();
+  if (apiKey && /\s/u.test(apiKey)) {
+    throw new DecisionError("Escalation apiKey must not contain whitespace", "invalid_config");
+  }
+  if (apiKey && apiKeyFile) {
+    throw new DecisionError("Escalation accepts apiKey or apiKeyFile, not both", "invalid_config");
+  }
+  if (apiKeyFile && !isAbsolute(apiKeyFile)) {
+    throw new DecisionError("Escalation apiKeyFile must be an absolute path", "invalid_config");
+  }
+
+  const timeoutMs = input.timeoutMs ?? 30_000;
+  if (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 0) {
+    throw new DecisionError("Escalation timeoutMs must be a non-negative integer (0 = unlimited)", "invalid_config");
+  }
+
+  let maxOutputTokens: number | undefined;
+  if (input.maxOutputTokens !== undefined) {
+    if (typeof input.maxOutputTokens !== "number" || !Number.isInteger(input.maxOutputTokens) || input.maxOutputTokens < 0) {
+      throw new DecisionError("Escalation maxOutputTokens must be a non-negative integer (0 = unlimited)", "invalid_config");
+    }
+    if (input.maxOutputTokens > 0) maxOutputTokens = input.maxOutputTokens;
+  }
+
+  if (input.systemPrompt !== undefined && (typeof input.systemPrompt !== "string" || !input.systemPrompt.trim())) {
+    throw new DecisionError("Escalation systemPrompt must be a non-empty string", "invalid_config");
+  }
+  const systemPrompt = input.systemPrompt?.trim();
+
+  const api: EscalationApi = input.api === undefined || input.api === "auto"
+    ? (isResponsesPath(endpoint) ? "responses" : "chat_completions")
+    : input.api;
+
+  return {
+    endpoint,
+    api,
+    model,
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(apiKey ? { apiKey } : {}),
+    ...(apiKeyFile ? { apiKeyFile } : {}),
+    timeoutMs,
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+    ...(systemPrompt ? { systemPrompt } : {}),
+  };
 }
 
 export function defaultDecisionModel(endpoint = DEFAULT_DECISIONS_ENDPOINT): string {
@@ -216,6 +353,10 @@ export function resolveDecisionConfig(input: DecisionModelConfig = {}): Resolved
     ? (isSystemOnePath(endpoint) ? "systemone" : "decisions")
     : input.dialect;
 
+  const escalation = input.escalation !== undefined
+    ? resolveEscalationConfig(input.escalation, endpoint)
+    : undefined;
+
   return {
     endpoint,
     ...(extractionsEndpoint ? { extractionsEndpoint } : {}),
@@ -227,5 +368,6 @@ export function resolveDecisionConfig(input: DecisionModelConfig = {}): Resolved
     ambientEnvKeys: input.ambientEnvKeys ?? defaultAmbientEnvKeys(endpoint),
     fileEnvKeys: input.fileEnvKeys ?? defaultFileEnvKeys(endpoint),
     preDispatchRetryAfterOrigins: input.preDispatchRetryAfterOrigins ?? [CODEX_ORIGIN],
+    ...(escalation ? { escalation } : {}),
   };
 }

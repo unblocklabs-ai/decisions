@@ -8,14 +8,19 @@ export {
   defaultDecisionModel,
   defaultFileEnvKeys,
   deriveExtractionsEndpoint,
+  deriveResponsesEndpoint,
   estimateStateTokens,
   isLoopbackHostname,
   matchesDecisionModel,
   resolveDecisionConfig,
+  resolveEscalationConfig,
   validateDecisionEndpoint,
   type DecisionDialect,
   type DecisionModelConfig,
+  type EscalationApi,
+  type EscalationConfig,
   type ResolvedDecisionConfig,
+  type ResolvedEscalationConfig,
 } from "./src/config.js";
 
 export { resolveDecisionApiKey } from "./src/credentials.js";
@@ -74,6 +79,20 @@ export {
   type ScalarExtractionAnswer,
   type TextField,
 } from "./src/extractions.js";
+
+export {
+  DEFAULT_ESCALATION_SYSTEM_PROMPT,
+  buildEscalationRequestBody,
+  isEscalatableError,
+  parseEscalationResponse,
+  resolveEscalationMaxOutputTokens,
+  resolveEscalationTimeoutMs,
+  type EscalateInput,
+  type EscalateOverrides,
+  type EscalateResult,
+  type ExtractWithEscalationOptions,
+  type ExtractWithEscalationResult,
+} from "./src/escalate.js";
 
 export {
   createDecisionClient,
